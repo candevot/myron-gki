@@ -1,0 +1,26 @@
+name: Clean caches
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: '输入 yes 确认清理所有构建缓存'
+        required: true
+        default: 'no'
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  purge:
+    if: inputs.confirm == 'yes'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete all action caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh cache delete --all --repo "$REPO" || true
+          gh cache list --repo "$REPO" --limit 100 || true
