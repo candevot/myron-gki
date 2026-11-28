@@ -4,75 +4,109 @@ on:
   workflow_dispatch:
     inputs:
       kernel_family:
-        description: "GKI 内核族（All = 六族全编，耗时很久）"
+        description: "GKI 内核族"
         type: choice
-        options:
-          - All
-          - 5.10-android12
-          - 5.10-android13
-          - 5.15-android13
-          - 5.15-android14
-          - 6.1-android14
-          - 6.6-android15
-          - 6.12-android16
-          - 6.18-android17
+        options: [6.12-android16, 6.6-android15, 6.1-android14]
         default: 6.12-android16
       page_size:
-        description: "ARM64 页大小（16k 仅 6.1/6.6/6.12/6.18 支持）"
+        description: "页大小（本机 4k，不要改 16k）"
         type: choice
         options: ["4k", "16k"]
         default: "4k"
       root_flavor:
         description: "Root 方案"
         type: choice
-        options:
-          - BakaSU
-          - SukiSU-Nova
-          - KernelSU-Next
-          - KernelSU
-          - FinaSU
-          - NoRoot
+        options: [SukiSU-Nova, BakaSU, KernelSU-Next, KernelSU, NoRoot]
         default: SukiSU-Nova
+      brand:
+        description: "内核版本串前缀"
+        type: string
+        default: Myron-GKI
+
+      # ---------- 默认开启 ----------
+      use_bbg:
+        description: "【默认】Baseband Guard 防格/分区保护"
+        type: boolean
+        default: true
       use_susfs:
-        description: "SUSFS（root 隐藏）"
+        description: "【默认】SUSFS root 隐藏"
         type: boolean
         default: true
+      use_adios:
+        description: "【默认】ADIOS I/O 调度器"
+        type: boolean
+        default: true
+      use_lz4:
+        description: "【默认】ZRAM lz4/lz4hc 压缩"
+        type: boolean
+        default: true
+
+      # ---------- 默认关闭 ----------
+      use_unicode_fix:
+        description: "SUSFS Unicode 绕过修复"
+        type: boolean
+        default: false
       use_kpm:
-        description: "KPM（内核补丁模块）"
+        description: "KPM 内核补丁模块（KPatch-Next）"
         type: boolean
-        default: true
-      use_lz4kd:
-        description: "ZRAM lz4kd / lz4hc 压缩"
-        type: boolean
-        default: true
+        default: false
       use_bbrv3:
         description: "BBRv3 拥塞控制"
         type: boolean
-        default: true
+        default: false
+      better_net:
+        description: "网络杂项（tcp_nodelay / sk_mem / IPv6 NAT）"
+        type: boolean
+        default: false
       use_ntsync:
         description: "NTSync"
         type: boolean
-        default: true
-      use_bbg:
-        description: "Baseband Guard（分区保护）"
-        type: boolean
-        default: true
+        default: false
       use_droidspaces:
-        description: "DroidSpaces（容器运行时）"
+        description: "DroidSpaces 容器"
         type: boolean
         default: false
-      use_rekernel:
-        description: "Re:Kernel 调度补丁"
+      use_f2fs_opt:
+        description: "F2FS 优化"
         type: boolean
         default: false
-      use_adios:
-        description: "Adios I/O 调度器"
+      use_ext4_opt:
+        description: "EXT4 / block 优化"
         type: boolean
         default: false
-      better_net:
-        description: "网络杂项（WireGuard/IPSet/force_tcp_nodelay 等）"
+      use_mem_opt:
+        description: "内存与运算优化"
         type: boolean
-        default: true
+        default: false
+      use_align_opt:
+        description: "缓存行对齐优化"
+        type: boolean
+        default: false
+      use_cpufreq_opt:
+        description: "调频 / CPU 扫描优化"
+        type: boolean
+        default: false
+      use_sched_opt:
+        description: "冻结超时优化"
+        type: boolean
+        default: false
+      use_standby_opt:
+        description: "待机省电组"
+        type: boolean
+        default: false
+      use_log_quiet:
+        description: "内核日志降噪"
+        type: boolean
+        default: false
+      use_usbadb_gate:
+        description: "usbadb-gate USB 调试闸门"
+        type: boolean
+        default: false
+      use_hide_adb:
+        description: "隐藏 ADB JDWP 套接字"
+        type: boolean
+        default: false
+
       release_type:
         description: "产出方式"
         type: choice
@@ -84,28 +118,19 @@ permissions:
   actions: write
 
 concurrency:
-  group: gki-${{ github.ref }}-${{ inputs.kernel_family }}
+  group: gki-${{ inputs.kernel_family }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   resolve:
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.gen.outputs.matrix }}
       tag: ${{ steps.gen.outputs.tag }}
     steps:
       - id: gen
-        env:
-          FAM: ${{ inputs.kernel_family }}
-          PS: ${{ inputs.page_size }}
         run: |
           python3 - <<'EOF' >> "$GITHUB_OUTPUT"
-          import json, os, datetime
-          fam = os.environ["FAM"]
-          allf = ["5.10-android12","5.10-android13","5.15-android13","5.15-android14",
-                  "6.1-android14","6.6-android15","6.12-android16","6.18-android17"]
-          sel = allf if fam == "All" else [fam]
-          print("matrix=" + json.dumps({"include": [{"family": f} for f in sel]}))
+          import datetime
           print("tag=gki-" + datetime.datetime.utcnow().strftime("%Y%m%d-%H%M"))
           EOF
 
@@ -113,10 +138,6 @@ jobs:
     needs: resolve
     runs-on: ubuntu-latest
     timeout-minutes: 300
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -139,36 +160,44 @@ jobs:
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: ${{ matrix.family }}-${{ inputs.page_size }}
+          key: ${{ inputs.kernel_family }}-${{ inputs.page_size }}
           max-size: 2G
 
-      - name: Build ${{ matrix.family }}
+      - name: Build ${{ inputs.kernel_family }}
         env:
-          FAMILY: ${{ matrix.family }}
+          FAMILY: ${{ inputs.kernel_family }}
           PAGE_SIZE: ${{ inputs.page_size }}
           ROOT_FLAVOR: ${{ inputs.root_flavor }}
-          USE_SUSFS: ${{ inputs.use_susfs }}
-          USE_KSU: ${{ inputs.root_flavor != 'NoRoot' }}
-          USE_KPM: ${{ inputs.use_kpm }}
-          USE_LZ4KD: ${{ inputs.use_lz4kd }}
-          USE_BBRV3: ${{ inputs.use_bbrv3 }}
-          USE_NTSYNC: ${{ inputs.use_ntsync }}
+          BRAND: ${{ inputs.brand }}
           USE_BBG: ${{ inputs.use_bbg }}
-          USE_DROIDSPACES: ${{ inputs.use_droidspaces }}
-          USE_REKERNEL: ${{ inputs.use_rekernel }}
+          USE_SUSFS: ${{ inputs.use_susfs }}
           USE_ADIOS: ${{ inputs.use_adios }}
+          USE_LZ4: ${{ inputs.use_lz4 }}
+          USE_UNICODE_FIX: ${{ inputs.use_unicode_fix }}
+          USE_KPM: ${{ inputs.use_kpm }}
+          USE_BBRV3: ${{ inputs.use_bbrv3 }}
           BETTER_NET: ${{ inputs.better_net }}
-          BRAND: ${{ inputs.root_flavor }}
+          USE_NTSYNC: ${{ inputs.use_ntsync }}
+          USE_DROIDSPACES: ${{ inputs.use_droidspaces }}
+          USE_F2FS_OPT: ${{ inputs.use_f2fs_opt }}
+          USE_EXT4_OPT: ${{ inputs.use_ext4_opt }}
+          USE_MEM_OPT: ${{ inputs.use_mem_opt }}
+          USE_ALIGN_OPT: ${{ inputs.use_align_opt }}
+          USE_CPUFREQ_OPT: ${{ inputs.use_cpufreq_opt }}
+          USE_SCHED_OPT: ${{ inputs.use_sched_opt }}
+          USE_STANDBY_OPT: ${{ inputs.use_standby_opt }}
+          USE_LOG_QUIET: ${{ inputs.use_log_quiet }}
+          USE_USBADB_GATE: ${{ inputs.use_usbadb_gate }}
+          USE_HIDE_ADB: ${{ inputs.use_hide_adb }}
         run: bash scripts/build-device.sh
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: gki-${{ matrix.family }}-${{ inputs.page_size }}-${{ inputs.root_flavor }}
+          name: gki-${{ inputs.kernel_family }}-${{ inputs.page_size }}-${{ inputs.root_flavor }}
           path: |
             work/out/*.zip
             work/out/Image*
-            work/out/*.txt
           if-no-files-found: error
           retention-days: 14
 
@@ -180,22 +209,17 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-
       - name: Package
         run: |
-          cd artifacts
-          for d in */; do (cd "$d" && zip -r9 "../${d%/}.zip" . >/dev/null); done
+          cd artifacts && for d in */; do (cd "$d" && zip -r9 "../${d%/}.zip" . >/dev/null); done
           mkdir -p ../out && mv *.zip ../out/ || true
-
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.resolve.outputs.tag }}-${{ inputs.kernel_family }}
-          name: "${{ inputs.kernel_family }} / ${{ inputs.root_flavor }} / ${{ inputs.page_size }}"
+          tag_name: ${{ needs.resolve.outputs.tag }}
+          name: "${{ inputs.kernel_family }} · ${{ inputs.root_flavor }}"
           prerelease: ${{ inputs.release_type == 'Pre-Release' }}
           files: out/*.zip
           body: |
-            自动构建：`${{ inputs.kernel_family }}` · `${{ inputs.root_flavor }}` · page_size=`${{ inputs.page_size }}`
-
-            SUSFS=${{ inputs.use_susfs }} KPM=${{ inputs.use_kpm }} lz4kd=${{ inputs.use_lz4kd }}
-            BBRv3=${{ inputs.use_bbrv3 }} NTSync=${{ inputs.use_ntsync }} BBG=${{ inputs.use_bbg }}
-            DroidSpaces=${{ inputs.use_droidspaces }} Re:Kernel=${{ inputs.use_rekernel }} Adios=${{ inputs.use_adios }}
+            `${{ inputs.kernel_family }}` / `${{ inputs.root_flavor }}` / `${{ inputs.page_size }}`
+            BBG=${{ inputs.use_bbg }} SUSFS=${{ inputs.use_susfs }} ADIOS=${{ inputs.use_adios }} lz4=${{ inputs.use_lz4 }}
+            KPM=${{ inputs.use_kpm }} BBRv3=${{ inputs.use_bbrv3 }} NTSync=${{ inputs.use_ntsync }}

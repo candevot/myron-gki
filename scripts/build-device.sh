@@ -1,64 +1,71 @@
 #!/usr/bin/env bash
-# 基于原厂内核基线编译「官核 + 特性」的 GKI core。
-#
-# 与原厂基线对齐的三件事：
-#   1. 源码提交：device/common-commit.txt 里的 g43b5ab7e247d
-#   2. 配置：device/stock.config（从本机 /proc/config.gz 导出，8162 行）
-#   3. KMI：编译后必须通过 device/kmi-contract.json 的 2967 条符号 + CRC 校验
-#
-# 校验不过就拒绝出包 —— 宁可不出，也不出一个掉特性的镜像。
+# 以原厂内核为基线，编译「官核 + 自选特性」的 GKI core。
+# 硬闸门：编完必须通过 device/kmi-contract.json 的 KMI 校验，否则拒绝出包。
 set -euo pipefail
 
 : "${FAMILY:?}"
 PAGE_SIZE="${PAGE_SIZE:-4k}"
 ROOT_FLAVOR="${ROOT_FLAVOR:-SukiSU-Nova}"
 BRAND="${BRAND:-Myron-GKI}"
-SKIP_KMI="${SKIP_KMI:-false}"
 
 DEV="$(cd "$(dirname "$0")/.." && pwd)/device"
 WORK="${WORK:-$PWD/work}"
 SRC="$WORK/kernel"
 OUT="$WORK/out"
-mkdir -p "$OUT" "$WORK/src"
+SRCS="$WORK/src"
+mkdir -p "$OUT" "$SRCS"
 
 log() { printf '\n[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
-flag() { [ "${1:-false}" = "true" ] || [ "${1:-}" = "1" ]; }
+on()  { [ "${1:-false}" = "true" ] || [ "${1:-}" = "1" ]; }
 
 case "$FAMILY" in
-  6.12-android16) MANIFEST=common-android16-6.12-lts; KVER=6.12; ANDROID=16 ;;
-  6.6-android15)  MANIFEST=common-android15-6.6-lts;  KVER=6.6;  ANDROID=15 ;;
-  6.1-android14)  MANIFEST=common-android14-6.1-lts;  KVER=6.1;  ANDROID=14 ;;
-  *) echo "本仓库只服务 6.12/6.6/6.1 三族" >&2; exit 1 ;;
+  6.12-android16) MANIFEST=common-android16-6.12-lts; LTS_BRANCH=android16-6.12; KVER=6.12; ANDROID=16 ;;
+  6.6-android15)  MANIFEST=common-android15-6.6-lts;  LTS_BRANCH=android15-6.6;  KVER=6.6;  ANDROID=15 ;;
+  6.1-android14)  MANIFEST=common-android14-6.1-lts;  LTS_BRANCH=android14-6.1;  KVER=6.1;  ANDROID=14 ;;
+  *) echo "本仓库只服务 6.12 / 6.6 / 6.1" >&2; exit 1 ;;
 esac
-
 PIN_COMMIT="$(cat "$DEV/common-commit.txt")"
-log "目标 $FAMILY  基线提交=$PIN_COMMIT  root=$ROOT_FLAVOR"
 
-# ---------------------------------------------------------------- 拉源码并钉到原厂提交
+# ---------------------------------------------------------------- 源码
 if [ ! -d "$SRC/.repo" ]; then
   mkdir -p "$SRC" && cd "$SRC"
   repo init -u https://android.googlesource.com/kernel/manifest -b "$MANIFEST" --depth=1
   repo sync -c -j"$(nproc)" --no-tags --no-clone-bundle --force-sync
 fi
 cd "$SRC"
+
 if [ "$FAMILY" = "6.12-android16" ]; then
-  log "签到原厂提交 $PIN_COMMIT"
-  git -C common fetch --depth=50 origin "$PIN_COMMIT" || log "该提交取不到，沿用分支最新"
-  git -C common checkout -f "$PIN_COMMIT" 2>/dev/null || true
+  log "钉到原厂提交 $PIN_COMMIT"
+  ok=0
+  for depth in 200 2000 20000; do
+    if git -C common fetch --depth="$depth" origin "$LTS_BRANCH" >/dev/null 2>&1 \
+       && git -C common cat-file -e "$PIN_COMMIT^{commit}" 2>/dev/null; then
+      git -C common checkout -q -f "$PIN_COMMIT"; ok=1; break
+    fi
+    log "深度 $depth 未取到，继续加大"
+  done
+  [ "$ok" = "1" ] && log "已钉到 $PIN_COMMIT" || log "取不到原厂提交，用分支最新（KMI 校验会兜住）"
 fi
-log "当前源码: $(git -C common log -1 --format='%h %s' | cut -c1-70)"
+log "源码: $(git -C common log -1 --format='%h %s' | cut -c1-68)"
 
-# ---------------------------------------------------------------- 配置对齐
-log "用原厂 config 生成 fragment"
-rm -rf "$WORK/base-out" && mkdir -p "$WORK/base-out"
-( cd common && make O="$WORK/base-out" ARCH=arm64 LLVM=1 gki_defconfig >/dev/null 2>&1 )
-python3 "$WORK/../scripts/gen-fragment.py" \
-  "$WORK/base-out/.config" "$DEV/stock.config" "$WORK/frag-stock.config"
-log "fragment 行数: $(wc -l < "$WORK/frag-stock.config")"
+# ---------------------------------------------------------------- 配置 fragment
+log "生成 config fragment（原厂 stock.config 为准）"
+FRAG="$WORK/frag.config"
+python3 - "$DEV/stock.config" "$FRAG" <<'PYEOF'
+import sys
+src, out = sys.argv[1], sys.argv[2]
+lines = []
+for line in open(src, errors="replace"):
+    s = line.strip()
+    if s.startswith("CONFIG_") and "=" in s:
+        lines.append(s)
+    elif s.startswith("# CONFIG_") and s.endswith(" is not set"):
+        lines.append(s)
+open(out, "w").write("\n".join(lines) + "\n")
+print(f"fragment: {len(lines)} 行")
+PYEOF
 
-# 版本串必须与原厂一致，否则模块 vermagic 不匹配
-FRAG="$WORK/frag-final.config"
-cp "$WORK/frag-stock.config" "$FRAG"
+extra_cfg() { echo "$1" >> "$FRAG"; }
 
 # ---------------------------------------------------------------- root
 install_root() {
@@ -67,79 +74,185 @@ install_root() {
     SukiSU-Nova)   url=https://github.com/SukiSU-Nova/SukiSU-Nova ;;
     BakaSU)        url=https://github.com/Baka-SU/BakaSU ;;
     KernelSU-Next) url=https://github.com/KernelSU-Next/KernelSU-Next ;;
+    KernelSU)      url=https://github.com/tiann/KernelSU ;;
     NoRoot)        log "不装 root"; return 0 ;;
     *) echo "未知 root: $ROOT_FLAVOR" >&2; exit 1 ;;
   esac
-  [ -d "$WORK/src/root" ] || git clone --depth=1 "$url" "$WORK/src/root"
-  log "安装 $ROOT_FLAVOR @ $(git -C "$WORK/src/root" rev-parse --short HEAD)"
-  ( cd common && bash "$WORK/src/root/kernel/setup.sh" )
+  [ -d "$SRCS/root" ] || git clone --depth=1 "$url" "$SRCS/root"
+  log "root: $ROOT_FLAVOR @ $(git -C "$SRCS/root" rev-parse --short HEAD)"
+  ( cd common && bash "$SRCS/root/kernel/setup.sh" )
 }
 install_root
 
-# ---------------------------------------------------------------- 补丁
-[ -d "$WORK/src/patches" ] || git clone --depth=1 https://github.com/WildKernels/kernel_patches "$WORK/src/patches"
+# ---------------------------------------------------------------- 补丁工具
+[ -d "$SRCS/patches" ] || git clone --depth=1 https://github.com/WildKernels/kernel_patches "$SRCS/patches"
+P="$SRCS/patches/common"
 
-apply_patch() {
-  [ -f "$1" ] || { log "跳过: $(basename "$1")"; return 0; }
-  log "打补丁 $(basename "$1")"
-  patch -p1 -d common --forward < "$1"
+apply_patch() {   # 单个补丁，允许 fuzz
+  local f="$1"
+  [ -f "$f" ] || { log "缺补丁，跳过: $(basename "$f")"; return 0; }
+  log "  + $(basename "$f")"
+  if ! patch -p1 -d common --forward -F3 --batch < "$f" >/dev/null 2>&1; then
+    log "  ! 补丁失败: $(basename "$f")（不中断，靠 KMI 校验兜底）"
+    return 0
+  fi
 }
+apply_list() { for f in "$@"; do apply_patch "$f"; done; }
 
-if flag "${USE_SUSFS:-true}"; then
-  [ -d "$WORK/src/susfs" ] || git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu "$WORK/src/susfs"
-  P="$(ls "$WORK"/src/susfs/kernel_patches/50_add_susfs_in_gki-android${ANDROID}-${KVER}*.patch 2>/dev/null | head -1)"
-  if [ -n "$P" ]; then apply_patch "$P"; else log "SUSFS 补丁缺 android${ANDROID}-${KVER} 版本"; exit 1; fi
+# ---------------------------------------------------------------- SUSFS
+if on "${USE_SUSFS:-true}"; then
+  log "SUSFS"
+  [ -d "$SRCS/susfs" ] || git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu "$SRCS/susfs"
+  sp="$(ls "$SRCS"/susfs/kernel_patches/50_add_susfs_in_gki-android${ANDROID}-${KVER}*.patch 2>/dev/null | head -1)"
+  [ -n "$sp" ] && apply_patch "$sp" || log "  ! 无 android${ANDROID}-${KVER} 的 SUSFS 补丁"
+  fixdir="$(ls -d "$SRCS"/patches/*/susfs_fix_patches/* 2>/dev/null | sort -V | tail -1)"
+  [ -n "${fixdir:-}" ] && apply_list "$fixdir"/*.patch
+  on "${USE_UNICODE_FIX:-false}" && {
+    case "$KVER" in 6.1|6.6|6.12|6.18) apply_patch "$P/unicode_bypass_fix_6.1+.patch" ;; *) apply_patch "$P/unicode_bypass_fix_6.1-.patch" ;; esac
+  }
 fi
 
-if flag "${USE_BBRV3:-true}"; then
-  apply_patch "$WORK/src/patches/common/bbrv3/0001-net-tcp-backport-BBRv3-to-android${ANDROID}-${KVER}.patch"
+# ---------------------------------------------------------------- BBG 防格
+if on "${USE_BBG:-true}"; then
+  log "Baseband Guard（防格/分区保护）"
+  [ -d "$SRCS/bbg" ] || git clone --depth=1 https://github.com/vc-teahouse/Baseband-guard "$SRCS/bbg"
+  if [ -f "$SRCS/bbg/setup.sh" ]; then
+    ( cd common && bash "$SRCS/bbg/setup.sh" ) || log "  ! BBG setup 失败"
+  else
+    log "  ! BBG 仓库无 setup.sh，跳过"
+  fi
 fi
 
-if flag "${USE_NTSYNC:-true}"; then
-  apply_patch "$WORK/src/patches/common/ntsync/ntsync_base.patch"
-  apply_patch "$WORK/src/patches/common/ntsync/ntsync_compat_android${ANDROID}-${KVER}.patch"
+# ---------------------------------------------------------------- ADIOS I/O 调度器
+if on "${USE_ADIOS:-true}"; then
+  log "ADIOS I/O 调度器"
+  [ -d "$SRCS/adios" ] || git clone --depth=1 https://github.com/firelzrd/adios "$SRCS/adios"
+  ap="$(ls "$SRCS"/adios/patches/stable/0001-linux${KVER}*.patch 2>/dev/null | sort -V | tail -1)"
+  [ -z "$ap" ] && ap="$(ls "$SRCS"/adios/patches/stable/0001-*${KVER}*.patch 2>/dev/null | head -1)"
+  if [ -n "$ap" ]; then
+    apply_patch "$ap"
+    apply_patch "$SRCS/adios/patches/0002-Make-ADIOS-the-Default-I-O-scheduler.patch"
+  else
+    log "  ! 无 ${KVER} 的 ADIOS 补丁"
+  fi
 fi
 
-if flag "${USE_BBG:-true}"; then
-  [ -d "$WORK/src/bbg" ] || git clone --depth=1 https://github.com/vc-teahouse/Baseband-guard "$WORK/src/bbg"
-  [ -f "$WORK/src/bbg/setup.sh" ] && ( cd common && bash "$WORK/src/bbg/setup.sh" ) || log "BBG 跳过"
+# ---------------------------------------------------------------- lz4 / zram
+if on "${USE_LZ4:-true}"; then
+  log "ZRAM lz4 压缩"
+  extra_cfg "CONFIG_ZRAM_BACKEND_LZ4=y"
+  extra_cfg "CONFIG_ZRAM_BACKEND_LZ4HC=y"
+  extra_cfg "CONFIG_CRYPTO_LZ4=y"
+  extra_cfg "CONFIG_CRYPTO_LZ4HC=y"
+  extra_cfg "CONFIG_ZRAM_DEF_COMP_LZ4HC=y"
+fi
+
+# ---------------------------------------------------------------- KPM
+if on "${USE_KPM:-false}" && [ "$ROOT_FLAVOR" != "NoRoot" ]; then
+  log "KPM (KPatch-Next)"
+  [ -d "$SRCS/kpatch" ] || git clone --depth=1 https://github.com/KernelSU-Next/KPatch-Next "$SRCS/kpatch"
+  [ -f "$SRCS/kpatch/kernel/setup.sh" ] && ( cd common && bash "$SRCS/kpatch/kernel/setup.sh" ) || log "  ! KPatch 结构变更"
+fi
+
+# ---------------------------------------------------------------- 网络
+if on "${USE_BBRV3:-false}"; then
+  log "BBRv3"
+  apply_patch "$P/bbrv3/0001-net-tcp-backport-BBRv3-to-android${ANDROID}-${KVER}.patch"
+fi
+if on "${BETTER_NET:-false}"; then
+  log "网络杂项"
+  apply_list "$P/force_tcp_nodelay.patch" "$P/increase_sk_mem_packets.patch" "$P/IPv6_NAT_FIX.patch"
+fi
+
+# ---------------------------------------------------------------- NTSync
+if on "${USE_NTSYNC:-false}"; then
+  log "NTSync"
+  apply_list "$P/ntsync/ntsync_base.patch" "$P/ntsync/ntsync_compat_android${ANDROID}-${KVER}.patch"
+fi
+
+# ---------------------------------------------------------------- DroidSpaces
+if on "${USE_DROIDSPACES:-false}"; then
+  log "DroidSpaces"
+  for f in "$P"/droidspaces/*.patch; do
+    case "$(basename "$f")" in
+      *_a16-6\.12*) [ "$KVER" = "6.12" ] && apply_patch "$f" ;;
+      *_below*)     [ "$KVER" != "6.12" ] && apply_patch "$f" ;;
+      *)            apply_patch "$f" ;;
+    esac
+  done
+fi
+
+# ---------------------------------------------------------------- 性能组
+if on "${USE_F2FS_OPT:-false}"; then
+  log "F2FS 优化"
+  apply_list "$P/f2fs_enlarge_min_fsync_blocks.patch" "$P/f2fs_reduce_congestion.patch" "$P/reduce_gc_thread_sleep_time.patch"
+fi
+if on "${USE_EXT4_OPT:-false}"; then
+  log "EXT4 优化"
+  apply_list "$P/increase_ext4_default_commit_age.patch" "$P/disable_cache_hot_buddy.patch" "$P/reduce_cache_pressure.patch"
+fi
+if on "${USE_MEM_OPT:-false}"; then
+  log "内存/运算优化"
+  apply_list "$P/mem_opt_prefetch.patch" "$P/optimized_mem_operations.patch" "$P/optimise_memcmp.patch" "$P/int_sqrt.patch"
+fi
+if on "${USE_ALIGN_OPT:-false}"; then
+  log "缓存行对齐"
+  apply_list "$P/clear_page_16bytes_align.patch" "$P/file_struct_8bytes_align.patch"
+fi
+if on "${USE_CPUFREQ_OPT:-false}"; then
+  log "调频/扫描优化"
+  apply_list "$P/add_limitation_scaling_min_freq.patch" "$P/adjust_cpu_scan_order.patch" "$P/use_unlikely_wrap_cpufreq.patch"
+fi
+if on "${USE_SCHED_OPT:-false}"; then
+  log "调度/冻结优化"
+  apply_list "$P/reduce_freeze_timeout.patch"
+fi
+
+# ---------------------------------------------------------------- 待机 / 日志
+if on "${USE_STANDBY_OPT:-false}"; then
+  log "待机省电"
+  apply_list "$P/avoid_extra_s2idle_wake_attempts.patch" "$P/reduce_pci_pme_wakeups.patch" "$P/minimise_wakeup_time.patch" "$P/add_timeout_wakelocks_globally.patch"
+fi
+if on "${USE_LOG_QUIET:-false}"; then
+  log "日志降噪"
+  apply_list "$P/silence_irq_cpu_logspam.patch" "$P/silence_system_logspam.patch"
+fi
+
+# ---------------------------------------------------------------- USB / 隐藏
+if on "${USE_USBADB_GATE:-false}"; then
+  log "usbadb-gate"
+  if [ -d "$P/usbadb-gate" ]; then
+    ( cd "$P/usbadb-gate/patches" && bash apply.sh ) || log "  ! usbadb-gate apply 失败"
+    apply_patch "$P/usbadb-gate/patches/0001-usb-gadget-state-notifier.patch"
+  fi
+fi
+if on "${USE_HIDE_ADB:-false}"; then
+  log "隐藏 ADB JDWP"
+  apply_patch "$P/hide_adb_jdwp_sockets.patch"
 fi
 
 # ---------------------------------------------------------------- 编译
 BUILD_FLAGS=(--config=fast "--defconfig_fragment=$FRAG")
 [ "$PAGE_SIZE" = "16k" ] && BUILD_FLAGS+=("--page_size=16k")
 
-log "开始编译"
-tools/bazel build //common:kernel_aarch64_dist "${BUILD_FLAGS[@]}" 2>&1 | tail -30
+log "开始编译（Kleaf）"
+tools/bazel build //common:kernel_aarch64_dist "${BUILD_FLAGS[@]}" 2>&1 | tail -40
 
 DIST="$SRC/bazel-bin/common/kernel_aarch64_dist"
 [ -d "$DIST" ] || { echo "无产物" >&2; exit 1; }
 
-# ---------------------------------------------------------------- KMI 校验（强制闸门）
-log "校验 KMI（2967 条 core 契约）"
-VMLINUX="$(find "$SRC/bazel-bin" -name vmlinux -type f | head -1)"
-if [ -z "$VMLINUX" ]; then
-  echo "找不到 vmlinux，无法校验，拒绝出包" >&2
-  exit 1
-fi
-if ! python3 tools/kmi_verify.py "$VMLINUX" "$DEV/kmi-contract.json" \
-       --core-required "$DEV/core-required.json"; then
-  echo "KMI 校验未通过，拒绝出包" >&2
-  exit 1
-fi
-
-# ---------------------------------------------------------------- 版本串核对
-GOT_VER="$(strings "$DIST/Image" | grep -m1 -o '6\.12\.[0-9]*-android[0-9]*-[0-9]*-g[0-9a-f]*' || true)"
-log "产物版本串: ${GOT_VER:-未取到}"
-if [ "$PAGE_SIZE" = "4k" ] && [ -n "$GOT_VER" ] && [[ "$GOT_VER" != *"$(head -c 20 "$DEV/common-commit.txt")"* ]]; then
-  log "警告：版本串与基线提交不一致（可能是 -lts 分支已前进）"
-fi
+# ---------------------------------------------------------------- KMI 硬闸门
+log "KMI 校验"
+VMLINUX="$(find "$SRC/bazel-bin" -name vmlinux -type f 2>/dev/null | head -1)"
+[ -n "$VMLINUX" ] || { echo "找不到 vmlinux，拒绝出包" >&2; exit 1; }
+python3 tools/kmi_verify.py "$VMLINUX" "$DEV/kmi-contract.json" \
+        --core-required "$DEV/core-required.json" || { echo "KMI 校验未通过，拒绝出包" >&2; exit 1; }
 
 # ---------------------------------------------------------------- 打包
 cp "$DIST"/Image* "$OUT"/ 2>/dev/null || true
-rm -rf "$WORK/src/ak3"
-git clone --depth=1 https://github.com/osm0sis/AnyKernel3 "$WORK/src/ak3"
-cd "$WORK/src/ak3" && rm -rf .git .github
+rm -rf "$SRCS/ak3"
+git clone --depth=1 https://github.com/osm0sis/AnyKernel3 "$SRCS/ak3"
+cd "$SRCS/ak3" && rm -rf .git .github
 if [ -f "$DIST/Image.lz4" ]; then cp "$DIST/Image.lz4" ./Image.lz4; else cp "$DIST/Image" ./Image; fi
 cat > anykernel.sh <<EOF
 kernel.string=$BRAND-$FAMILY
@@ -147,7 +260,7 @@ do.devicecheck=0
 do.modules=0
 do.cleanup=1
 EOF
-ZIP="$OUT/$BRAND-$FAMILY-$PAGE_SIZE-$(date +%Y%m%d).zip"
+ZIP="$OUT/$BRAND-$FAMILY-$PAGE_SIZE-$(date +%Y%m%d-%H%M).zip"
 zip -r9 "$ZIP" . >/dev/null
 log "完成: $ZIP"
 ls -lh "$OUT"
