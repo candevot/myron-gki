@@ -102,8 +102,21 @@ def main():
     data, secs, names = load_elf(vmlinux)
     exports = build_exports(data, secs, names)
     print(f"vmlinux 导出: {len(exports)}")
+    # 解析自检：布局变更时宁可报「解析异常」，也不能误判成「KMI 不符」
     if len(exports) < 1000:
-        print("解析结果异常偏少，__ksymtab/__kcrctab 布局可能变了，需人工确认")
+        print("解析自检失败：导出符号数偏少，__ksymtab/__kcrctab 布局可能已变更")
+        return 1
+    uniq_crc = len({c for c in exports.values()})
+    if uniq_crc < len(exports) // 10:
+        print(f"解析自检失败：CRC 去重后仅 {uniq_crc} 个（共 {len(exports)}），"
+              "说明 CRC 段错位，校验结果不可信")
+        return 1
+    # 抽样核对：契约里的符号应大量命中 vmlinux 导出
+    hit = sum(1 for s in expected if s in exports)
+    ratio = hit / max(1, len(expected))
+    print(f"契约命中率: {hit}/{len(expected)} = {ratio:.1%}")
+    if ratio < 0.30:
+        print("解析自检失败：命中率过低，通常是取错了符号表或源码版本偏差过大")
         return 1
 
     missing = [s for s in expected if s not in exports]
