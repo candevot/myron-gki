@@ -46,10 +46,6 @@ on:
         default: true
 
       # ---------- 默认关闭 ----------
-      use_unicode_fix:
-        description: "SUSFS Unicode 绕过修复"
-        type: boolean
-        default: false
       use_kpm:
         description: "KPM 内核补丁模块（KPatch-Next）"
         type: boolean
@@ -178,7 +174,6 @@ jobs:
           USE_SUSFS: ${{ inputs.use_susfs }}
           USE_ADIOS: ${{ inputs.use_adios }}
           USE_LZ4: ${{ inputs.use_lz4 }}
-          USE_UNICODE_FIX: ${{ inputs.use_unicode_fix }}
           USE_KPM: ${{ inputs.use_kpm }}
           USE_BBRV3: ${{ inputs.use_bbrv3 }}
           BETTER_NET: ${{ inputs.better_net }}
