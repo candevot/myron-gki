@@ -22,6 +22,10 @@ on:
         description: "内核版本串前缀"
         type: string
         default: Myron-GKI
+      pin_kernel_version:
+        description: "把源码版本号对齐到原厂（vermagic 必须一致，否则 vendor 模块不加载）"
+        type: boolean
+        default: true
 
       # ---------- 默认开启 ----------
       use_bbg:
@@ -169,6 +173,7 @@ jobs:
           PAGE_SIZE: ${{ inputs.page_size }}
           ROOT_FLAVOR: ${{ inputs.root_flavor }}
           BRAND: ${{ inputs.brand }}
+          PIN_KERNEL_VERSION: ${{ inputs.pin_kernel_version }}
           USE_BBG: ${{ inputs.use_bbg }}
           USE_SUSFS: ${{ inputs.use_susfs }}
           USE_ADIOS: ${{ inputs.use_adios }}

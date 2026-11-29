@@ -35,22 +35,43 @@ fi
 cd "$SRC"
 
 if [ "$FAMILY" = "6.12-android16" ]; then
-  log "尝试钉到原厂提交 $PIN_COMMIT"
+  log "钉到原厂提交 $PIN_COMMIT"
+  pinned=0
   if git -C common cat-file -e "$PIN_COMMIT^{commit}" 2>/dev/null; then
-    git -C common checkout -q -f "$PIN_COMMIT" && log "已钉到 $PIN_COMMIT"
-  elif git -C common fetch --depth=2000 origin "$PIN_COMMIT" >/dev/null 2>&1 \
-       && git -C common checkout -q -f "$PIN_COMMIT"; then
-    log "已钉到 $PIN_COMMIT（补拉成功）"
+    git -C common checkout -q -f "$PIN_COMMIT"; pinned=1
   else
-    log "取不到该提交，用分支最新；靠下面的版本号自检 + KMI 校验兜底"
+    for d in 500 5000 50000; do
+      log "  fetch 深度 $d"
+      if timeout 900 git -C common fetch --depth="$d" origin "$LTS_BRANCH" >"$WORK/fetch.log" 2>&1; then
+        if git -C common cat-file -e "$PIN_COMMIT^{commit}" 2>/dev/null; then
+          git -C common checkout -q -f "$PIN_COMMIT"; pinned=1; break
+        fi
+        log "    深度 $d 内没有该提交"
+      else
+        log "    fetch 失败: $(tail -1 "$WORK/fetch.log" | cut -c1-140)"
+      fi
+    done
+  fi
+  if [ "$pinned" = "1" ]; then
+    log "已钉到 $PIN_COMMIT"
+  else
+    log "! 取不到 $PIN_COMMIT，改用分支最新（由版本自检 + KMI 校验判定可用性）"
   fi
 
-  # 版本自检：原厂内核是 6.12.69
   want_ver="$(cat "$DEV/kernel-version.txt" 2>/dev/null || echo 6.12.69)"
   got_ver="$(awk '/^VERSION =/{v=$3}/^PATCHLEVEL =/{p=$3}/^SUBLEVEL =/{s=$3}END{print v"."p"."s}' common/Makefile 2>/dev/null)"
-  log "版本自检: 源码=$got_ver 原厂=$want_ver"
-  if [ -n "$got_ver" ] && [ "$got_ver" != "$want_ver" ]; then
-    log "! 版本不一致，KMI 校验大概率失败（需要换成 6.12.$want_ver 对应提交）"
+  log "版本自检: 源码 $got_ver / 原厂 $want_ver"
+  export ORIG_KVER="$got_ver"
+
+  # 把版本号对齐到原厂，使 vermagic 与 402 个 vendor 模块一致
+  if on "${PIN_KERNEL_VERSION:-true}" && [ -n "$got_ver" ] && [ "$got_ver" != "$want_ver" ]; then
+    wv="${want_ver%%.*}"; wp="$(echo "$want_ver" | cut -d. -f2)"; ws="$(echo "$want_ver" | cut -d. -f3)"
+    log "对齐 Makefile 版本 -> $want_ver（vermagic 必须与原厂模块一致）"
+    sed -i "s/^VERSION = .*/VERSION = $wv/" common/Makefile
+    sed -i "s/^PATCHLEVEL = .*/PATCHLEVEL = $wp/" common/Makefile
+    sed -i "s/^SUBLEVEL = .*/SUBLEVEL = $ws/" common/Makefile
+    sed -i "/^EXTRAVERSION =/d" common/Makefile || true
+    log "对齐后: $(awk '/^VERSION =/{v=$3}/^PATCHLEVEL =/{p=$3}/^SUBLEVEL =/{s=$3}END{print v"."p"."s}' common/Makefile)"
   fi
 fi
 log "源码: $(git -C common log -1 --format='%h %s' | cut -c1-68)"
@@ -116,10 +137,12 @@ if on "${USE_SUSFS:-true}"; then
       url="https://gitlab.com/simonpunk/susfs4ksu.git"
       if [ -n "$br" ]; then
         log "  clone 分支 $br"
-        if timeout 240 git clone --depth=1 --single-branch -b "$br" "$url" "$SUSFS_DIR" >/dev/null 2>&1; then got=1; break; fi
+        if timeout 300 git clone --depth=1 --single-branch -b "$br" "$url" "$SUSFS_DIR" >"$WORK/susfs-clone.log" 2>&1; then got=1; break; fi
+        log "    失败: $(tail -1 "$WORK/susfs-clone.log" | cut -c1-140)"
       else
         log "  clone 默认分支"
-        if timeout 240 git clone --depth=1 "$url" "$SUSFS_DIR" >/dev/null 2>&1; then got=1; break; fi
+        if timeout 300 git clone --depth=1 "$url" "$SUSFS_DIR" >"$WORK/susfs-clone.log" 2>&1; then got=1; break; fi
+        log "    失败: $(tail -1 "$WORK/susfs-clone.log" | cut -c1-140)"
       fi
       rm -rf "$SUSFS_DIR"
     done
