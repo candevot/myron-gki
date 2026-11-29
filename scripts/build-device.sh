@@ -35,16 +35,23 @@ fi
 cd "$SRC"
 
 if [ "$FAMILY" = "6.12-android16" ]; then
-  log "钉到原厂提交 $PIN_COMMIT"
-  ok=0
-  for depth in 200 2000 20000; do
-    if git -C common fetch --depth="$depth" origin "$LTS_BRANCH" >/dev/null 2>&1 \
-       && git -C common cat-file -e "$PIN_COMMIT^{commit}" 2>/dev/null; then
-      git -C common checkout -q -f "$PIN_COMMIT"; ok=1; break
-    fi
-    log "深度 $depth 未取到，继续加大"
-  done
-  [ "$ok" = "1" ] && log "已钉到 $PIN_COMMIT" || log "取不到原厂提交，用分支最新（KMI 校验会兜住）"
+  log "尝试钉到原厂提交 $PIN_COMMIT"
+  if git -C common cat-file -e "$PIN_COMMIT^{commit}" 2>/dev/null; then
+    git -C common checkout -q -f "$PIN_COMMIT" && log "已钉到 $PIN_COMMIT"
+  elif git -C common fetch --depth=2000 origin "$PIN_COMMIT" >/dev/null 2>&1 \
+       && git -C common checkout -q -f "$PIN_COMMIT"; then
+    log "已钉到 $PIN_COMMIT（补拉成功）"
+  else
+    log "取不到该提交，用分支最新；靠下面的版本号自检 + KMI 校验兜底"
+  fi
+
+  # 版本自检：原厂内核是 6.12.69
+  want_ver="$(cat "$DEV/kernel-version.txt" 2>/dev/null || echo 6.12.69)"
+  got_ver="$(awk '/^VERSION =/{v=$3}/^PATCHLEVEL =/{p=$3}/^SUBLEVEL =/{s=$3}END{print v"."p"."s}' common/Makefile 2>/dev/null)"
+  log "版本自检: 源码=$got_ver 原厂=$want_ver"
+  if [ -n "$got_ver" ] && [ "$got_ver" != "$want_ver" ]; then
+    log "! 版本不一致，KMI 校验大概率失败（需要换成 6.12.$want_ver 对应提交）"
+  fi
 fi
 log "源码: $(git -C common log -1 --format='%h %s' | cut -c1-68)"
 
@@ -109,10 +116,10 @@ if on "${USE_SUSFS:-true}"; then
       url="https://gitlab.com/simonpunk/susfs4ksu.git"
       if [ -n "$br" ]; then
         log "  clone 分支 $br"
-        timeout 240 git clone --depth=1 --single-branch -b "$br" "$url" "$SUSFS_DIR" >/dev/null 2>&1 && { got=1; break; }
+        if timeout 240 git clone --depth=1 --single-branch -b "$br" "$url" "$SUSFS_DIR" >/dev/null 2>&1; then got=1; break; fi
       else
         log "  clone 默认分支"
-        timeout 240 git clone --depth=1 "$url" "$SUSFS_DIR" >/dev/null 2>&1 && { got=1; break; }
+        if timeout 240 git clone --depth=1 "$url" "$SUSFS_DIR" >/dev/null 2>&1; then got=1; break; fi
       fi
       rm -rf "$SUSFS_DIR"
     done
