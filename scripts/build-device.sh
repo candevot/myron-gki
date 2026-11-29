@@ -101,15 +101,41 @@ apply_list() { for f in "$@"; do apply_patch "$f"; done; }
 
 # ---------------------------------------------------------------- SUSFS
 if on "${USE_SUSFS:-true}"; then
-  log "SUSFS"
-  [ -d "$SRCS/susfs" ] || git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu "$SRCS/susfs"
-  sp="$(ls "$SRCS"/susfs/kernel_patches/50_add_susfs_in_gki-android${ANDROID}-${KVER}*.patch 2>/dev/null | head -1)"
-  [ -n "$sp" ] && apply_patch "$sp" || log "  ! 无 android${ANDROID}-${KVER} 的 SUSFS 补丁"
-  fixdir="$(ls -d "$SRCS"/patches/*/susfs_fix_patches/* 2>/dev/null | sort -V | tail -1)"
-  [ -n "${fixdir:-}" ] && apply_list "$fixdir"/*.patch
-  on "${USE_UNICODE_FIX:-false}" && {
-    case "$KVER" in 6.1|6.6|6.12|6.18) apply_patch "$P/unicode_bypass_fix_6.1+.patch" ;; *) apply_patch "$P/unicode_bypass_fix_6.1-.patch" ;; esac
-  }
+  log "SUSFS（多源尝试，失败不阻塞编译）"
+  SUSFS_DIR="$SRCS/susfs"
+  got=0
+  if [ ! -d "$SUSFS_DIR" ]; then
+    for br in "gki-${ANDROID}-${KVER}" "gki-${ANDROID}-${KVER}-lts" ""; do
+      url="https://gitlab.com/simonpunk/susfs4ksu.git"
+      if [ -n "$br" ]; then
+        log "  clone 分支 $br"
+        timeout 240 git clone --depth=1 --single-branch -b "$br" "$url" "$SUSFS_DIR" >/dev/null 2>&1 && { got=1; break; }
+      else
+        log "  clone 默认分支"
+        timeout 240 git clone --depth=1 "$url" "$SUSFS_DIR" >/dev/null 2>&1 && { got=1; break; }
+      fi
+      rm -rf "$SUSFS_DIR"
+    done
+  else
+    got=1
+  fi
+
+  if [ "$got" = "1" ]; then
+    sp="$(ls "$SUSFS_DIR"/kernel_patches/50_add_susfs_in_gki-android${ANDROID}-${KVER}*.patch 2>/dev/null | head -1)"
+    if [ -n "$sp" ]; then
+      log "  补丁: $(basename "$sp")"
+      apply_patch "$sp"
+      cp -a "$SUSFS_DIR"/kernel_patches/fs/. common/fs/ 2>/dev/null || true
+      cp -a "$SUSFS_DIR"/kernel_patches/include/linux/. common/include/linux/ 2>/dev/null || true
+      extra_cfg "CONFIG_KSU_SUSFS=y"
+      fixdir="$(ls -d "$SRCS"/patches/*/susfs_fix_patches/* 2>/dev/null | sort -V | tail -1)"
+      [ -n "${fixdir:-}" ] && apply_list "$fixdir"/*.patch
+    else
+      log "  ! 无 android${ANDROID}-${KVER} 补丁，跳过 SUSFS"
+    fi
+  else
+    log "  ! SUSFS 源不可达，本轮不带 SUSFS 继续编译"
+  fi
 fi
 
 # ---------------------------------------------------------------- BBG 防格
